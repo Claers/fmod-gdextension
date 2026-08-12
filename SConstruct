@@ -1,15 +1,51 @@
 #!/usr/bin/env python
 import os
+import platform
 import shutil
 import subprocess
 
+import SCons.Errors
 from SCons.Script import SConscript, ARGUMENTS, Action, Copy
 
 target_path = ARGUMENTS.pop("target_path", "demo/addons/fmod/libs/")
 target_name = ARGUMENTS.pop("target_name", "libGodotFmod")
 fmod_lib_dir = ARGUMENTS.pop("fmod_lib_dir", "../libs/fmod/")
 
+# Cross-compilation prefixes for Linux targets that the host cannot build natively.
+# godot-cpp only sets -march for these arches, it never switches the toolchain, so
+# building e.g. arm64 on an x86_64 host fails unless we point it at a cross compiler.
+linux_cross_prefixes = {
+    "arm64": "aarch64-linux-gnu-",
+    "arm32": "arm-linux-gnueabihf-",
+    "rv64": "riscv64-linux-gnu-",
+}
+
 env = SConscript("godot-cpp/SConstruct")
+
+if env["platform"] == "linux" and not env["use_llvm"]:
+    host_arch = platform.machine().lower()
+    host_aliases = {"amd64": "x86_64", "aarch64": "arm64", "i686": "x86_32", "i386": "x86_32"}
+    host_arch = host_aliases.get(host_arch, host_arch)
+
+    cross_prefix = linux_cross_prefixes.get(env["arch"])
+    if cross_prefix and env["arch"] != host_arch:
+        if not shutil.which(cross_prefix + "g++"):
+            raise SCons.Errors.UserError(
+                "Cross-compiling Linux {} from {} requires the '{}g++' toolchain, which was not found in PATH.\n"
+                "On Debian/Ubuntu install it with: sudo apt install g++-{} binutils-{}".format(
+                    env["arch"], host_arch, cross_prefix,
+                    cross_prefix.rstrip("-"), cross_prefix.rstrip("-")
+                )
+            )
+
+        print("Cross-compiling Linux {} using {}g++".format(env["arch"], cross_prefix))
+        env.Replace(
+            CC=cross_prefix + "gcc",
+            CXX=cross_prefix + "g++",
+            LINK=cross_prefix + "g++",
+            AR=cross_prefix + "ar",
+            RANLIB=cross_prefix + "ranlib",
+        )
 
 # Add those directory manually, so we can skip the godot_cpp directory when including headers in C++ files
 source_path = [
@@ -128,11 +164,16 @@ elif env["platform"] == "android":
     env.Append(LIBS=[libfmod, libfmodstudio])
 
 #Output is placed in the addons directory of the demo project directly
-target = "{}{}/{}.{}.{}".format(
-    target_path, env["platform"], target_name, env["platform"], env["target"]
-) if env["platform"] != "android" else "{}{}/{}/{}.{}.{}".format(
-    target_path, env["platform"], env["arch"], target_name, env["platform"], env["target"]
-)
+# Multi-arch platforms get a per-arch subfolder so each build keeps its own
+# matching set of FMOD libraries next to the extension binary.
+if env["platform"] in ("android", "linux", "windows"):
+    target = "{}{}/{}/{}.{}.{}".format(
+        target_path, env["platform"], env["arch"], target_name, env["platform"], env["target"]
+    )
+else:
+    target = "{}{}/{}.{}.{}".format(
+        target_path, env["platform"], target_name, env["platform"], env["target"]
+    )
 
 if env["platform"] == "macos":
     target = "{}.framework/{}.{}.{}".format(
@@ -180,11 +221,15 @@ def copy_fmod_libraries(self, arg, env, executor = None):
     fmod_core_lib_dir = ""
     fmod_studio_lib_dir = ""
 
-    addon_fmod_libs_output = "{}{}/".format(
-        target_path, env["platform"]
-    ) if env["platform"] != "android" else "{}{}/{}/".format(
-        target_path, env["platform"], env["arch"]
-    )
+    # Platforms that ship several arches must keep their FMOD libraries in
+    # per-arch folders, otherwise each build overwrites the previous arch's
+    # libraries in a shared folder and Godot fails to load the mismatched ones.
+    if env["platform"] in ("android", "linux", "windows"):
+        addon_fmod_libs_output = "{}{}/{}/".format(target_path, env["platform"], env["arch"])
+    else:
+        addon_fmod_libs_output = "{}{}/".format(target_path, env["platform"])
+
+    os.makedirs(addon_fmod_libs_output, exist_ok=True)
 
     if env["platform"] == "macos":
         fmod_core_lib_dir = env['fmod_lib_dir'] + 'osx/core/lib/'
