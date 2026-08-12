@@ -23,7 +23,7 @@ namespace godot {
 
     // FMOD debug callback function
     extern "C" {
-    FMOD_RESULT fmod_debug_callback(FMOD_DEBUG_FLAGS flags, const char* file, int line, const char* func, const char* message);
+    FMOD_RESULT F_CALL fmod_debug_callback(FMOD_DEBUG_FLAGS flags, const char* file, int line, const char* func, const char* message);
     }
 
 }// namespace godot

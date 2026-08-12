@@ -39,7 +39,7 @@ namespace godot {
                     file_path = ProjectSettings::get_singleton()->globalize_path(file_path);
                     file_path_utf8 = file_path.utf8();
 
-                    FMOD::Debug_Initialize(debug_flags, FMOD_DEBUG_MODE_FILE, nullptr, file_path_utf8);
+                    FMOD::Debug_Initialize(debug_flags, FMOD_DEBUG_MODE_FILE, nullptr, file_path_utf8.get_data());
                     break;
                 }
 
@@ -73,7 +73,7 @@ namespace godot {
     }
 
     extern "C" {
-    FMOD_RESULT fmod_debug_callback(FMOD_DEBUG_FLAGS flags, const char* file, int line, const char* func, const char* message) {
+    FMOD_RESULT F_CALL fmod_debug_callback(FMOD_DEBUG_FLAGS flags, const char* file, int line, const char* func, const char* message) {
         if (!message) { return FMOD_OK; }
 
         String debug_message;
