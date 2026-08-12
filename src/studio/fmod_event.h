@@ -19,6 +19,8 @@ namespace godot {
         FmodEvent() = default;
         ~FmodEvent() override;
 
+        void set_callback_parameter_name(const Callable& callback, const String& parameter_name);
+        void remove_callback_parameter_name(const String& parameter_name);
         float get_parameter_by_name(const String& parameter_name) const;
         void set_parameter_by_name(const String& parameter_name, float value) const;
         void set_parameter_by_name_with_label(const String& parameter_name, const String& label, bool ignoreseekspeed = false) const;

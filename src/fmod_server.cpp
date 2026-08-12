@@ -69,6 +69,8 @@ void FmodServer::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_global_parameter_desc_by_id", "parameter_id"), &FmodServer::get_global_parameter_desc_by_id);
     ClassDB::bind_method(D_METHOD("get_global_parameter_desc_count"), &FmodServer::get_global_parameter_desc_count);
     ClassDB::bind_method(D_METHOD("get_global_parameter_desc_list"), &FmodServer::get_global_parameter_desc_list);
+    ClassDB::bind_method(D_METHOD("set_global_parameter_callback", "callback", "parameter_name"), &FmodServer::set_global_parameter_callback);
+    ClassDB::bind_method(D_METHOD("remove_global_parameter_callback", "parameter_name"), &FmodServer::remove_global_parameter_callback);
 
     // LISTENERS
     ClassDB::bind_method(D_METHOD("add_listener", "index", "game_obj"), &FmodServer::add_listener);
@@ -186,7 +188,7 @@ void FmodServer::init(const Ref<FmodGeneralSettings>& p_settings) {
     advancedSettings.randomSeed = static_cast<unsigned int>(std::time(nullptr));// Use time as a seed
     ERROR_CHECK(coreSystem->setAdvancedSettings(&advancedSettings));
 
-    FMOD_STUDIO_INITFLAGS studio_init_flags = FMOD_STUDIO_INIT_NORMAL;
+    FMOD_STUDIO_INITFLAGS studio_init_flags = FMOD_STUDIO_INIT_SYNCHRONOUS_UPDATE;
 
     if (
 #ifdef TOOLS_ENABLED
@@ -234,16 +236,25 @@ void FmodServer::update() {
     // Check if bank are loaded, load buses, vca and event descriptions.
     cache->update_pending();
 
+    // Drain the queue under lock, then run the callbacks outside of it: callv runs
+    // arbitrary user script, and holding the mutex while it does would block the
+    // FMOD audio thread in add_callback, making it drop callbacks (or deadlock if
+    // the script triggers FMOD work that emits one).
+    List<Callback> callbacks_to_run;
     callback_mutex->lock();
-    for (const Callback& callback : callbacks_to_process) {
+    callbacks_to_run = callbacks_to_process;
+    callbacks_to_process.clear();
+    callback_mutex->unlock();
+
+    for (const Callback& callback : callbacks_to_run) {
         if (!callback.callable.is_valid()) { continue; }// Don't run the callback if the object has been killed
         godot::Array args = godot::Array();
         args.append(callback.fmod_callback_properties);
         args.append(callback.type);
         callback.callable.callv(args);
     }
-    callbacks_to_process.clear();
-    callback_mutex->unlock();
+
+    process_parameters_callbacks();
 
     Vector<OneShot*> one_shots_copy = oneShots;
     for (OneShot* oneShot : one_shots_copy) {
@@ -1029,16 +1040,19 @@ void FmodServer::set_global_parameter_by_id_with_label(uint64_t parameter_id, co
     );
 }
 
-float FmodServer::get_global_parameter_by_id(uint64_t parameter_id) {
+float FmodServer::get_global_parameter_by_fmod_id(const FMOD_STUDIO_PARAMETER_ID& parameter_id) {
     float value = -1.f;
-    // Return the final value so automation and command instruments are reflected,
-    // matching the FMOD profiler. The first out param is only the requested value.
-    float final_value = 0.f;
+    // See get_global_parameter_by_name.
+    float final_value = -1.f;
     ERROR_CHECK_WITH_REASON(
-      system->getParameterByID(ulong_to_fmod_parameter_id(parameter_id), &value, &final_value),
-      vformat("Cannot get global parameter %d", parameter_id)
+      system->getParameterByID(parameter_id, &value, &final_value),
+      vformat("Cannot get global parameter %s", String::num_uint64(fmod_parameter_id_to_ulong(parameter_id)))
     );
     return final_value;
+}
+
+float FmodServer::get_global_parameter_by_id(uint64_t parameter_id) {
+    return get_global_parameter_by_fmod_id(ulong_to_fmod_parameter_id(parameter_id));
 }
 
 Dictionary FmodServer::get_global_parameter_desc_by_name(const String& parameter_name) {
@@ -1108,6 +1122,102 @@ void FmodServer::add_callback(const Callback& callback) {
     callback_mutex->lock();
     callbacks_to_process.push_back(callback);
     callback_mutex->unlock();
+}
+
+String FmodServer::_make_parameter_callback_key(const ObjectID& p_instance_id, const String& p_parameter_name) {
+    return vformat("%s/%s", String::num_uint64(p_instance_id), p_parameter_name);
+}
+
+void FmodServer::add_parameter_callback(const ParameterCallback& callback) {
+    parameter_callbacks_to_process[_make_parameter_callback_key(callback.event_instance_id, callback.parameter_name)] =
+      callback;
+}
+
+void FmodServer::set_global_parameter_callback(const Callable& callback, const String& parameter_name) {
+    // Resolve the name to its id once, here: the watch is polled every update and
+    // looking the name up each time would repeat a string lookup inside FMOD.
+    FMOD_STUDIO_PARAMETER_DESCRIPTION parameter_description;
+    if (!ERROR_CHECK_WITH_REASON(
+          system->getParameterDescriptionByName(parameter_name.utf8().get_data(), &parameter_description),
+          vformat("Cannot watch unknown global parameter %s", parameter_name)
+        )) {
+        return;
+    }
+
+    // Seed with the current value so the callable only fires on an actual change.
+    const float current_value {get_global_parameter_by_fmod_id(parameter_description.id)};
+    // An invalid ObjectID marks the watch as global rather than instance bound.
+    add_parameter_callback({parameter_name, parameter_description.id, current_value, ObjectID(), callback});
+}
+
+void FmodServer::remove_global_parameter_callback(const String& parameter_name) {
+    remove_parameter_callback(ObjectID(), parameter_name);
+}
+
+void FmodServer::remove_parameter_callback(const ObjectID& p_instance_id, const String& parameter_name) {
+    parameter_callbacks_to_process.erase(_make_parameter_callback_key(p_instance_id, parameter_name));
+}
+
+void FmodServer::remove_all_parameter_callbacks_for_instance(const ObjectID& p_instance_id) {
+    Vector<String> keys_to_remove;
+    for (const KeyValue<String, ParameterCallback>& entry : parameter_callbacks_to_process) {
+        if (entry.value.event_instance_id == p_instance_id) { keys_to_remove.push_back(entry.key); }
+    }
+    for (const String& key : keys_to_remove) {
+        parameter_callbacks_to_process.erase(key);
+    }
+}
+
+void FmodServer::remove_all_parameter_callbacks() {
+    parameter_callbacks_to_process.clear();
+}
+
+void FmodServer::process_parameters_callbacks() {
+    if (parameter_callbacks_to_process.is_empty()) { return; }
+
+    // Sample every watched parameter first, then run the callables: a callable runs
+    // user script that may add or remove watches, which would invalidate iteration.
+    struct PendingCall {
+        Callable callable;
+        float value;
+    };
+    Vector<PendingCall> pending_calls;
+    Vector<String> keys_to_remove;
+
+    for (KeyValue<String, ParameterCallback>& entry : parameter_callbacks_to_process) {
+        ParameterCallback& callback {entry.value};
+
+        if (!callback.callable.is_valid()) {
+            keys_to_remove.push_back(entry.key);
+            continue;
+        }
+
+        float value;
+        if (callback.event_instance_id.is_valid()) {
+            // Watch bound to an event instance: drop it once that instance is gone.
+            auto* event_instance {Object::cast_to<FmodEvent>(ObjectDB::get_instance(callback.event_instance_id))};
+            if (!event_instance || !event_instance->is_valid()) {
+                keys_to_remove.push_back(entry.key);
+                continue;
+            }
+            value = event_instance->get_parameter_by_fmod_id(callback.parameter_id);
+        } else {
+            value = get_global_parameter_by_fmod_id(callback.parameter_id);
+        }
+
+        if (Math::abs(value - callback.value) > CMP_EPSILON) {
+            callback.value = value;
+            pending_calls.push_back({callback.callable, value});
+        }
+    }
+
+    for (const String& key : keys_to_remove) {
+        parameter_callbacks_to_process.erase(key);
+    }
+
+    for (const PendingCall& pending_call : pending_calls) {
+        pending_call.callable.call(pending_call.value);
+    }
 }
 
 void FmodServer::_apply_parameter_dict_to_event(const Ref<FmodEvent>& p_event, const Dictionary& parameters) {

@@ -161,7 +161,7 @@ Ref<FmodParameterDescription> FmodEventDescription::get_parameter_by_id(uint64_t
     FMOD_STUDIO_PARAMETER_ID param_id { ulong_to_fmod_parameter_id(id) };
     FMOD_STUDIO_PARAMETER_DESCRIPTION fmod_desc;
     if (ERROR_CHECK_WITH_REASON(_wrapped->getParameterDescriptionByID(param_id, &fmod_desc),
-                                vformat("Cannot get parameter %d description for event %s with guid %s", id, get_path(), get_guid_as_string()))) {
+                                vformat("Cannot get parameter %s description for event %s with guid %s", String::num_uint64(id), get_path(), get_guid_as_string()))) {
         param_desc = FmodParameterDescription::create_ref(fmod_desc);
     }
     return param_desc;
@@ -235,7 +235,7 @@ PackedStringArray FmodEventDescription::get_parameter_labels_by_id(uint64_t id) 
     PackedStringArray labels;
 
     Ref<FmodParameterDescription> parameter {get_parameter_by_id(id)};
-    if (!parameter->is_labeled()) {
+    if (parameter.is_null() || !parameter->is_labeled()) {
         return labels;
     }
 
@@ -250,7 +250,7 @@ PackedStringArray FmodEventDescription::get_parameter_labels_by_name(const Strin
     PackedStringArray labels;
 
     Ref<FmodParameterDescription> parameter {get_parameter_by_name(parameter_name)};
-    if (!parameter->is_labeled()) {
+    if (parameter.is_null() || !parameter->is_labeled()) {
         return labels;
     }
 
@@ -265,7 +265,7 @@ PackedStringArray FmodEventDescription::get_parameter_labels_by_index(int index)
     PackedStringArray labels;
 
     Ref<FmodParameterDescription> parameter {get_parameter_by_index(index)};
-    if (!parameter->is_labeled()) {
+    if (parameter.is_null() || !parameter->is_labeled()) {
         return labels;
     }
 

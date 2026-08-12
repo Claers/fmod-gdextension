@@ -7,6 +7,8 @@
 using namespace godot;
 
 void FmodEvent::_bind_methods() {
+    ClassDB::bind_method(D_METHOD("set_callback_parameter_name", "callback", "parameter_name"), &FmodEvent::set_callback_parameter_name);
+    ClassDB::bind_method(D_METHOD("remove_callback_parameter_name", "parameter_name"), &FmodEvent::remove_callback_parameter_name);
     ClassDB::bind_method(D_METHOD("get_parameter_by_name", "parameter_name"), &FmodEvent::get_parameter_by_name);
     ClassDB::bind_method(D_METHOD("set_parameter_by_name", "parameter_name", "value"), &FmodEvent::set_parameter_by_name);
     ClassDB::bind_method(D_METHOD("set_parameter_by_name_with_label", "parameter_name", "label", "ignoreseekspeed"), &FmodEvent::set_parameter_by_name_with_label);
@@ -58,6 +60,37 @@ void FmodEvent::_bind_methods() {
     BIND_ENUM_CONSTANT(FMOD_STUDIO_PLAYBACK_FORCEINT);
 }
 
+// Watch a parameter of this instance and invoke the callable whenever its value
+// changes. FMOD has no native notification for this, so FmodServer polls the value
+// once per update. Custom API, not a wrapper around an FMOD call.
+void FmodEvent::set_callback_parameter_name(const Callable& callback, const String& parameter_name) {
+    // Resolve the name to its id once, here: the watch is polled every update and
+    // looking the name up each time would repeat a string lookup inside FMOD.
+    FMOD::Studio::EventDescription* description {nullptr};
+    if (!ERROR_CHECK_WITH_REASON(_wrapped->getDescription(&description),
+                                 vformat("Cannot get description to watch parameter %s", parameter_name))) {
+        return;
+    }
+
+    FMOD_STUDIO_PARAMETER_DESCRIPTION parameter_description;
+    if (!ERROR_CHECK_WITH_REASON(
+          description->getParameterDescriptionByName(parameter_name.utf8().get_data(), &parameter_description),
+          vformat("Cannot watch unknown parameter %s", parameter_name)
+        )) {
+        return;
+    }
+
+    // Seed with the current value so the callable only fires on an actual change.
+    const float current_value {get_parameter_by_fmod_id(parameter_description.id)};
+    FmodServer::get_singleton()->add_parameter_callback(
+      {parameter_name, parameter_description.id, current_value, ObjectID(get_instance_id()), callback}
+    );
+}
+
+void FmodEvent::remove_callback_parameter_name(const String& parameter_name) {
+    FmodServer::get_singleton()->remove_parameter_callback(ObjectID(get_instance_id()), parameter_name);
+}
+
 float FmodEvent::get_parameter_by_name(const String& parameter_name) const {
     float p = -1;
     // Read the final value: it accounts for automation, modulation, seek speed and
@@ -86,9 +119,11 @@ float FmodEvent::get_parameter_by_id(uint64_t long_id) const {
 
 float FmodEvent::get_parameter_by_fmod_id(const FMOD_STUDIO_PARAMETER_ID& parameter_id) const {
     float value = -1.0f;
-    float final_value = -1;
+    // See get_parameter_by_name: the final value is the one that reflects automation
+    // and command instruments, matching the profiler.
+    float final_value = -1.0f;
     ERROR_CHECK_WITH_REASON(_wrapped->getParameterByID(parameter_id, &value, &final_value),
-                            vformat("Cannot get parameter with id: %d", fmod_parameter_id_to_ulong(parameter_id)));
+                            vformat("Cannot get parameter with id: %s", String::num_uint64(fmod_parameter_id_to_ulong(parameter_id))));
     return final_value;
 }
 
@@ -276,6 +311,12 @@ Ref<FmodChannelGroup> FmodEvent::get_channel_group() const {
 }
 
 FmodEvent::~FmodEvent() {
+    // Parameter watches only hold this instance's id, so drop them here rather than
+    // leaving dead entries for the next update to collect.
+    if (FmodServer* fmod_server {FmodServer::get_singleton()}) {
+        fmod_server->remove_all_parameter_callbacks_for_instance(ObjectID(get_instance_id()));
+    }
+
     if (is_valid()) {
         _wrapped->setUserData(nullptr);
     }

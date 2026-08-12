@@ -53,6 +53,20 @@ namespace godot {
         Dictionary fmod_callback_properties;
     };
 
+    // Polled parameter watch: FMOD has no native "parameter changed" callback, so
+    // the value is sampled once per update and compared with the previous sample.
+    struct ParameterCallback {
+        // Kept for diagnostics and for the callback key; lookups go through the id,
+        // which is resolved once on registration to avoid a name lookup per frame.
+        String parameter_name;
+        FMOD_STUDIO_PARAMETER_ID parameter_id {};
+        float value {0.f};
+        // Instance the watch is bound to, held weakly so watching a parameter never
+        // keeps the event alive. Invalid ObjectID means a global parameter.
+        ObjectID event_instance_id;
+        godot::Callable callable;
+    };
+
     class FmodServer : public Object {
         GDCLASS(FmodServer, Object);
 
@@ -109,6 +123,10 @@ namespace godot {
         // TODO: Change when https://github.com/godotengine/godot-cpp/pull/1091 is merged.
         Ref<Mutex> callback_mutex;
         List<Callback> callbacks_to_process;
+        // Keyed by "<instance id>/<parameter name>" so several instances can watch the
+        // same parameter without overwriting each other.
+        HashMap<String, ParameterCallback> parameter_callbacks_to_process;
+        static String _make_parameter_callback_key(const ObjectID& p_instance_id, const String& p_parameter_name);
 
 
         void _set_listener_attributes();
@@ -175,6 +193,7 @@ namespace godot {
         void set_global_parameter_by_id(uint64_t parameter_id, float value);
         void set_global_parameter_by_id_with_label(uint64_t parameter_id, const String& label);
         float get_global_parameter_by_id(uint64_t parameter_id);
+        float get_global_parameter_by_fmod_id(const FMOD_STUDIO_PARAMETER_ID& parameter_id);
         Dictionary get_global_parameter_desc_by_name(const String& parameter_name);
         Dictionary get_global_parameter_desc_by_id(uint64_t parameter_id);
         int get_global_parameter_desc_count();
@@ -228,6 +247,13 @@ namespace godot {
 
         //CALLBACKS
         void add_callback(const Callback& callback);
+        void add_parameter_callback(const ParameterCallback& parameter_callback);
+        void set_global_parameter_callback(const Callable& callback, const String& parameter_name);
+        void remove_global_parameter_callback(const String& parameter_name);
+        void remove_parameter_callback(const ObjectID& p_instance_id, const String& parameter_name);
+        void remove_all_parameter_callbacks_for_instance(const ObjectID& p_instance_id);
+        void remove_all_parameter_callbacks();
+        void process_parameters_callbacks();
 
         /* Helper methods */
     private:
